@@ -62,6 +62,8 @@ struct InputDeviceConfigurationOverride {
  * Specifies various options that modify the behavior of the input reader.
  */
 struct InputReaderConfiguration {
+    int32_t athenaKeyboardScrollPercent{100};
+
     // Describes changes that have occurred.
     enum class Change : uint32_t {
         // The mouse pointer speed changed.

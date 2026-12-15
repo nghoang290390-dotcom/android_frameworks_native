@@ -19,6 +19,7 @@
 // clang-format on
 
 #include "TouchInputMapper.h"
+#include "AthenaTypingRejection.h"
 
 #include <algorithm>
 #include <chrono>
@@ -161,6 +162,9 @@ uint32_t TouchInputMapper::getSources() const {
     // by the external stylus state. That's why we don't add it directly to mSource during
     // configuration.
     return mSource |
+            (mParameters.deviceType == Parameters::DeviceType::TOUCH_PAD
+                     ? AINPUT_SOURCE_ROTARY_ENCODER
+                     : 0) |
             (mExternalStylusPresence == ExternalStylusPresence::TOUCH_FUSION
                      ? AINPUT_SOURCE_BLUETOOTH_STYLUS
                      : 0);
@@ -176,6 +180,11 @@ void TouchInputMapper::populateDeviceInfo(InputDeviceInfo& info) {
     info.addMotionRange(mOrientedRanges.x);
     info.addMotionRange(mOrientedRanges.y);
     info.addMotionRange(mOrientedRanges.pressure);
+
+    if (mParameters.deviceType == Parameters::DeviceType::TOUCH_PAD) {
+        info.addMotionRange(AMOTION_EVENT_AXIS_VSCROLL, AINPUT_SOURCE_TOUCHSCREEN,
+                            -1.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+    }
 
     if (mOrientedRanges.size) {
         info.addMotionRange(*mOrientedRanges.size);
@@ -430,6 +439,8 @@ TouchInputMapper::Parameters::DeviceType TouchInputMapper::computeDeviceType(
         deviceType = Parameters::DeviceType::TOUCH_SCREEN;
     } else if (deviceTypeString == "touchNavigation") {
         deviceType = Parameters::DeviceType::TOUCH_NAVIGATION;
+    } else if (deviceTypeString == "touchPad") {
+        deviceType = Parameters::DeviceType::TOUCH_PAD;
     } else if (deviceTypeString == "pointer") {
         deviceType = Parameters::DeviceType::POINTER;
     } else if (deviceTypeString != "default" && deviceTypeString != "") {
@@ -506,7 +517,8 @@ std::optional<DisplayViewport> TouchInputMapper::findViewport() {
     }
 
     // 4. Use a non-display viewport for touch navigation devices.
-    if (mParameters.deviceType == Parameters::DeviceType::TOUCH_NAVIGATION) {
+    if (mParameters.deviceType == Parameters::DeviceType::TOUCH_NAVIGATION ||
+        mParameters.deviceType == Parameters::DeviceType::TOUCH_PAD) {
         // Touch navigation devices can work without being associated with a display since they
         // are focus-dispatched events, so use a non-display viewport.
         DisplayViewport viewport;
@@ -881,6 +893,9 @@ void TouchInputMapper::configureInputDevice(nsecs_t when, bool* outResetNeeded) 
         if (hasStylus()) {
             mSource |= AINPUT_SOURCE_STYLUS;
         }
+    } else if (mParameters.deviceType == Parameters::DeviceType::TOUCH_PAD) {
+        mSource = AINPUT_SOURCE_TOUCHPAD;
+        mDeviceMode = DeviceMode::NAVIGATION;
     } else if (mParameters.deviceType == Parameters::DeviceType::TOUCH_NAVIGATION) {
         mSource = AINPUT_SOURCE_TOUCH_NAVIGATION | AINPUT_SOURCE_TOUCHPAD;
         mDeviceMode = DeviceMode::NAVIGATION;
@@ -1484,6 +1499,58 @@ std::list<NotifyArgs> TouchInputMapper::cookAndDispatch(nsecs_t when, nsecs_t re
     if (!mCurrentMotionAborted) {
         out += dispatchButtonRelease(when, readTime, policyFlags);
         out += dispatchHoverExit(when, readTime, policyFlags);
+        // KEY2_TOUCHPAD_TOUCHSCREEN_SCROLL
+        // Convert physical keyboard touchpad movement to vertical mouse wheel scrolling.
+        if (mParameters.deviceType == Parameters::DeviceType::TOUCH_PAD &&
+            !(getContext()->getGlobalMetaState() & AMETA_SHIFT_ON)) {
+            const auto& previous = mLastRawState.rawPointerData;
+            const auto& current = mCurrentRawState.rawPointerData;
+
+            if (previous.touchingIdBits.count() == 1 &&
+                current.touchingIdBits.count() == 1) {
+                const uint32_t id = current.touchingIdBits.firstMarkedBit();
+
+                if (previous.touchingIdBits.hasBit(id)) {
+                    const float dy = current.pointerForId(id).y -
+                                     previous.pointerForId(id).y;
+
+                    if (dy != 0.0f && (getDeviceName() != "touch_keypad" ||
+                                     !athena_typing::suppress(when))) {
+                        const float height = std::max(
+                                1.0f,
+                                static_cast<float>(mRawPointerAxes.getRawHeight()));
+                        // Scale only the physical KEY2 keyboard, not external touchpads.
+                        const float scale = getDeviceName() == "touch_keypad"
+                                ? std::clamp(mConfig.athenaKeyboardScrollPercent, 30, 200) / 100.0f
+                                : 1.0f;
+                        const float scroll = dy * 10.0f / height * scale;
+
+                        PointerCoords coords;
+                        coords.clear();
+                        coords.setAxisValue(AMOTION_EVENT_AXIS_X, 540.0f);
+                        coords.setAxisValue(AMOTION_EVENT_AXIS_Y, 800.0f);
+                        coords.setAxisValue(AMOTION_EVENT_AXIS_VSCROLL, scroll);
+
+                        PointerProperties props;
+                        props.clear();
+                        props.id = 0;
+                        props.toolType = ToolType::FINGER;
+
+                        out.push_back(NotifyMotionArgs(
+                                getContext()->getNextId(), when, readTime,
+                                getDeviceId(), AINPUT_SOURCE_TOUCHSCREEN,
+                                ui::LogicalDisplayId::DEFAULT,
+                                policyFlags, AMOTION_EVENT_ACTION_SCROLL,
+                                0, 0, getContext()->getGlobalMetaState(),
+                                0, MotionClassification::NONE, 1,
+                                &props, &coords, 0, 0,
+                                540.0f, 800.0f,
+                                0, {}));
+                    }
+                }
+            }
+        }
+        // KEY2: also deliver original touchpad gestures to the IME.
         out += dispatchTouches(when, readTime, policyFlags);
         out += dispatchHoverEnterAndMove(when, readTime, policyFlags);
         out += dispatchButtonPress(when, readTime, policyFlags);

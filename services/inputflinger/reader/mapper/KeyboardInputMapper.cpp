@@ -15,10 +15,12 @@
  */
 
 // clang-format off
+#include <algorithm>
 #include "../Macros.h"
 // clang-format on
 
 #include "KeyboardInputMapper.h"
+#include "AthenaTypingRejection.h"
 
 #include <ftl/enum.h>
 #include <input/KeyboardClassifier.h>
@@ -227,6 +229,45 @@ std::list<NotifyArgs> KeyboardInputMapper::reconfigure(nsecs_t when,
 }
 
 bool KeyboardInputMapper::updateKeyboardLayoutOverlay() {
+    const auto& identifier = getDeviceContext().getDeviceIdentifier();
+
+    // KEY2: use the selected Android layout to choose a BlackBerry-specific
+    // overlay. Stock overlays replace entire key declarations and would discard
+    // physical-keyboard Alt + number/symbol mappings.
+    if (identifier.name == "stmpe_keypad") {
+        auto selected = getDeviceContext().getContext()->getPolicy()->getKeyboardLayoutOverlay(
+                identifier, getKeyboardLayoutInfo());
+        if (selected != nullptr) {
+            int32_t key21 = AKEYCODE_UNKNOWN;
+            int32_t key44 = AKEYCODE_UNKNOWN;
+            int32_t key16 = AKEYCODE_UNKNOWN;
+            int32_t key17 = AKEYCODE_UNKNOWN;
+            int32_t key30 = AKEYCODE_UNKNOWN;
+            selected->mapKey(21, 0, &key21);
+            selected->mapKey(44, 0, &key44);
+            selected->mapKey(16, 0, &key16);
+            selected->mapKey(17, 0, &key17);
+            selected->mapKey(30, 0, &key30);
+
+            const char* customPath = nullptr;
+            if (key21 == AKEYCODE_Z && key44 == AKEYCODE_Y) {
+                customPath = "/vendor/usr/keychars/stmpe_key2_qwertz_overlay.kcm";
+            } else if (key16 == AKEYCODE_A && key17 == AKEYCODE_Z &&
+                       key30 == AKEYCODE_Q) {
+                customPath = "/vendor/usr/keychars/stmpe_key2_azerty_overlay.kcm";
+            }
+            if (customPath != nullptr) {
+                auto custom = KeyCharacterMap::load(customPath, KeyCharacterMap::Format::OVERLAY);
+                if (custom.ok()) {
+                    return getDeviceContext().setKeyboardLayoutOverlay(
+                            std::shared_ptr<KeyCharacterMap>(std::move(custom.value())));
+                }
+            }
+        }
+        // Default English US/UK: retain the original BlackBerry Alt behavior.
+        return getDeviceContext().setKeyboardLayoutOverlay(nullptr);
+    }
+
     std::shared_ptr<KeyCharacterMap> keyboardLayout =
             getDeviceContext()
                     .getContext()
@@ -251,6 +292,7 @@ void KeyboardInputMapper::dumpParameters(std::string& dump) const {
 }
 
 std::list<NotifyArgs> KeyboardInputMapper::reset(nsecs_t when) {
+    if (getDeviceName() == "stmpe_keypad") athena_typing::reset();
     std::list<NotifyArgs> out = cancelAllDownKeys(when);
     mHidUsageAccumulator.reset();
 
@@ -261,6 +303,9 @@ std::list<NotifyArgs> KeyboardInputMapper::reset(nsecs_t when) {
 }
 
 std::list<NotifyArgs> KeyboardInputMapper::process(const RawEvent& rawEvent) {
+    if (getDeviceName() == "stmpe_keypad" && rawEvent.type == EV_KEY) {
+        athena_typing::record(rawEvent.when, rawEvent.code, rawEvent.value);
+    }
     std::list<NotifyArgs> out;
     mHidUsageAccumulator.process(rawEvent);
     switch (rawEvent.type) {
@@ -384,6 +429,70 @@ std::list<NotifyArgs> KeyboardInputMapper::processKey(nsecs_t when, nsecs_t read
 
     if (mParameters.handlesKeyRepeat) {
         policyFlags |= POLICY_FLAG_DISABLE_KEY_REPEAT;
+    }
+
+    // KEY2: FUNCTION + C/V/X = Copy/Paste/Cut.
+    // Remember active shortcuts until their letter keys are released.
+    const bool key2Keyboard = getDeviceName() == "stmpe_keypad";
+    const bool functionHeld = (mMetaState & AMETA_FUNCTION_ON) != 0;
+    const bool clipboardKey = keyCode == AKEYCODE_C ||
+                              keyCode == AKEYCODE_V ||
+                              keyCode == AKEYCODE_X;
+
+    auto shortcutIt = std::find(
+            mKey2ClipboardHeldScans.begin(),
+            mKey2ClipboardHeldScans.end(), scanCode);
+
+    const bool activeShortcut =
+            shortcutIt != mKey2ClipboardHeldScans.end();
+
+    const bool startShortcut =
+            key2Keyboard && down && !keyDownIndex &&
+            functionHeld && clipboardKey && !activeShortcut;
+
+    if (startShortcut) {
+        const bool firstShortcut = mKey2ClipboardHeldScans.empty();
+        mKey2ClipboardHeldScans.push_back(scanCode);
+
+        if (firstShortcut) {
+            out.emplace_back(NotifyKeyArgs(
+                    getContext()->getNextId(), when, readTime, deviceId,
+                    getEventSource(), getDisplayId(), policyFlags,
+                    AKEY_EVENT_ACTION_DOWN, flags,
+                    AKEYCODE_CTRL_LEFT, 0,
+                    keyMetaState | AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON,
+                    when));
+        }
+    }
+
+    if (key2Keyboard && (startShortcut || activeShortcut)) {
+        const int32_t ctrlMeta =
+                keyMetaState | AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON;
+
+        out.emplace_back(NotifyKeyArgs(
+                getContext()->getNextId(), when, readTime, deviceId,
+                getEventSource(), getDisplayId(), policyFlags,
+                down ? AKEY_EVENT_ACTION_DOWN : AKEY_EVENT_ACTION_UP,
+                flags, keyCode, scanCode, ctrlMeta, downTime));
+
+        if (!down) {
+            auto it = std::find(
+                    mKey2ClipboardHeldScans.begin(),
+                    mKey2ClipboardHeldScans.end(), scanCode);
+
+            if (it != mKey2ClipboardHeldScans.end()) {
+                mKey2ClipboardHeldScans.erase(it);
+            }
+
+            if (mKey2ClipboardHeldScans.empty()) {
+                out.emplace_back(NotifyKeyArgs(
+                        getContext()->getNextId(), when, readTime, deviceId,
+                        getEventSource(), getDisplayId(), policyFlags,
+                        AKEY_EVENT_ACTION_UP, flags,
+                        AKEYCODE_CTRL_LEFT, 0, keyMetaState, when));
+            }
+        }
+        return out;
     }
 
     out.emplace_back(NotifyKeyArgs(getContext()->getNextId(), when, readTime, deviceId,

@@ -70,6 +70,8 @@ private:
     int32_t mRotationMapOffset; // determines if and how volume keys rotate
 
     std::vector<KeyDown> mKeyDowns{}; // keys that are down
+    // KEY2: active nine-dot clipboard shortcuts.
+    std::vector<int32_t> mKey2ClipboardHeldScans;
     int32_t mMetaState{};
 
     HidUsageAccumulator mHidUsageAccumulator;
